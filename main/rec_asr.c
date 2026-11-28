@@ -20,6 +20,9 @@
 static const char *TAG = "REC_ASR";
 static void (*_lcd_sleep_cb)(bool sleep);
 
+// 发送 websocket 数据的超时时间，避免断线时长期阻塞录音任务
+#define ASR_SEND_TIMEOUT_MS     200
+
 
 // 用新任务执行音箱命令
 #if CONFIG_SWITCH86_XMIOT_ENABLE
@@ -101,29 +104,48 @@ static void send_speaker_cmd(const char* data, size_t cmd_len)
 // 语音识别结果处理
 static void asr_result_process(const char* data_ptr, int data_len)
 {
+    if (data_ptr == NULL || data_len <= 8){
+        return;
+    }
+
+    const char* const data_end = data_ptr + data_len;
+
     // 简化：直接查找text字段，没有用json解析
+    // 注意：所有查找都必须限制在本次收到的 data_len 范围内，
+    // 否则 websocket 分片时找不到闭合引号会越界读，长期运行会随机崩溃
     int i;
     for (i=0; i<(data_len-8); i++){
         if (memcmp(data_ptr+i, "\"text\":\"", 8) == 0){
             const char* startptr = data_ptr+i+8;
-            const char* endptr = strchr(startptr, '"');
-            if (endptr != NULL){
-                size_t clen = (size_t)(endptr-startptr);
-                ESP_LOGI(TAG, "Received CMD=%.*s", clen,  startptr);
- 
-                // 在这修改唤醒词
-                if ((memcmp(startptr, "丫丫", 6) == 0) || (memcmp(startptr, "小丫", 6) == 0)
-                    || (memcmp(startptr, "压压", 6) == 0)){
-
-                    send_speaker_cmd(startptr+6, clen-6);
+            const char* endptr = NULL;
+            const char* p;
+            for (p=startptr; p<data_end; p++){
+                if (*p == '"'){
+                    endptr = p;
+                    break;
                 }
-                else if((memcmp(startptr, "打开", 6) == 0) || (memcmp(startptr, "关闭", 6) == 0)){
-                    if (memcmp(startptr+6, "夜灯", 6) == 0){
-                        _lcd_sleep_cb(memcmp(startptr, "关闭", 6) == 0);
-                    }
-                    else {
-                        send_speaker_cmd(startptr, clen);
-                    }
+            }
+            if (endptr == NULL){
+                // 本帧是分片，闭合引号不在本帧内，跳过
+                continue;
+            }
+            size_t clen = (size_t)(endptr-startptr);
+            ESP_LOGI(TAG, "Received CMD=%.*s", (int)clen,  startptr);
+
+            // 在这修改唤醒词
+            if (clen >= 6
+                && ((memcmp(startptr, "丫丫", 6) == 0) || (memcmp(startptr, "小丫", 6) == 0)
+                    || (memcmp(startptr, "压压", 6) == 0))){
+
+                send_speaker_cmd(startptr+6, clen-6);
+            }
+            else if(clen >= 6
+                && ((memcmp(startptr, "打开", 6) == 0) || (memcmp(startptr, "关闭", 6) == 0))){
+                if (clen >= 12 && memcmp(startptr+6, "夜灯", 6) == 0){
+                    _lcd_sleep_cb(memcmp(startptr, "关闭", 6) == 0);
+                }
+                else {
+                    send_speaker_cmd(startptr, clen);
                 }
             }
         }
@@ -213,13 +235,16 @@ static void websocket_task(i2s_chan_handle_t rx_handle)
     char i2s_readraw_buff[32*30];  // 录音缓冲区
     int rec_cnt = 0; // 有效录音数量
     int nav_cnt = 0; // 无声数量
+    const TickType_t send_timeout = pdMS_TO_TICKS(ASR_SEND_TIMEOUT_MS);
     while (true){
         size_t bytes_read = 0;
-        ESP_ERROR_CHECK(i2s_channel_read(rx_handle, i2s_readraw_buff, sizeof(i2s_readraw_buff), &bytes_read, 1000));
+        // 读超时/瞬时错误就 abort 重启
+        ESP_ERROR_CHECK(i2s_channel_read(rx_handle, i2s_readraw_buff, sizeof(i2s_readraw_buff), &bytes_read, 1000));        
 
         // 检查WebSocket连接状态
         if (!esp_websocket_client_is_connected(client)) {
 			rec_cnt  = 0;
+			nav_cnt  = 0;
 			continue;
         }
 
@@ -227,8 +252,14 @@ static void websocket_task(i2s_chan_handle_t rx_handle)
         int vs = fvad_process(fvad, (int16_t*)i2s_readraw_buff, bytes_read/2);
         if (rec_cnt == 0) {
             if (vs == 1) {
-                esp_websocket_client_send_text(client, fun_asr_start_str, strlen(fun_asr_start_str), portMAX_DELAY);
-                esp_websocket_client_send_bin(client, i2s_readraw_buff, bytes_read, portMAX_DELAY);
+                // 发送失败（例如发送瞬间断线）则重置状态，避免与服务端会话错位
+                if (esp_websocket_client_send_text(client, fun_asr_start_str, strlen(fun_asr_start_str), send_timeout) < 0
+                    || esp_websocket_client_send_bin(client, i2s_readraw_buff, bytes_read, send_timeout) < 0){
+                    ESP_LOGW(TAG, "send start failed");
+                    rec_cnt = 0;
+                    nav_cnt = 0;
+                    continue;
+                }
                 rec_cnt = 1;
                 nav_cnt = 0;
                 ESP_LOGI(TAG, "start");
@@ -236,14 +267,22 @@ static void websocket_task(i2s_chan_handle_t rx_handle)
             continue;
         }
 
-        esp_websocket_client_send_bin(client, i2s_readraw_buff, bytes_read, portMAX_DELAY);
+        if (esp_websocket_client_send_bin(client, i2s_readraw_buff, bytes_read, send_timeout) < 0){
+            ESP_LOGW(TAG, "send audio failed, reset session");
+            rec_cnt = 0;
+            nav_cnt = 0;
+            continue;
+        }
         rec_cnt ++;
         nav_cnt = (vs == 1)? 0 : (nav_cnt + 1);
 
         if ((rec_cnt >= 100) || (nav_cnt >= 10)){ // 3秒 或 连续300毫秒没有声音
-            esp_websocket_client_send_text(client, fun_asr_finish_str, strlen(fun_asr_finish_str), portMAX_DELAY);
+            if (esp_websocket_client_send_text(client, fun_asr_finish_str, strlen(fun_asr_finish_str), send_timeout) < 0){
+                ESP_LOGW(TAG, "send finish failed");
+            }
             ESP_LOGI(TAG, "rec_cnt=%d, nav_cnt=%d, end", rec_cnt, nav_cnt);
             rec_cnt = 0;
+            nav_cnt = 0;
         }
     }
     
