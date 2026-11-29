@@ -65,6 +65,7 @@ static lv_thread_t threadConfig, threadWeather, threadCmd;
 static const int httpd_port = 8123;
 static yos_httpd_handle_t httpd_server;
 static int32_t _httpd_uri_handler(void* req);
+extern int32_t ota_update_handler(void* req); // main/ota_update.c
 
 static char* merge_two_strings(const char* s1, const char* s2);
 static void ui_load_cb(int32_t index);
@@ -612,6 +613,13 @@ static int32_t _httpd_uri_handler(void* req) {
         }
         yos_httpd_req_body_free(req, body);
         return yos_httpd_resp_send(req, "ok", 2);
+    }
+    else if (memcmp(uri, "/api/update", 11) == 0) {
+#ifdef _WIN32
+        return yos_httpd_resp_send(req, "not supported", 12);
+#else
+        return ota_update_handler(req);
+#endif
     }
     else if (memcmp(uri, "/api/", 4) == 0) {
 #ifdef _WIN32
